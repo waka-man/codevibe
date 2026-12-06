@@ -38,6 +38,12 @@ jest.mock('vscode', () => ({
         lineCount: text.split('\n').length - (text.endsWith('\n') ? 1 : 0),
       };
     }),
+    // Issue #47: capture the save listener so tests can simulate the
+    // student pressing Ctrl+S on a hand-written file.
+    onDidSaveTextDocument: jest.fn((cb: any) => {
+      mockSaveHandlers.push(cb);
+      return { dispose: jest.fn() };
+    }),
     textDocuments: [],
     getWorkspaceFolder: jest.fn(() => undefined),
     workspaceFolders: undefined as any,
@@ -56,6 +62,9 @@ jest.mock('vscode', () => ({
 }), { virtual: true });
 
 import { UnifiedAITracker } from '../UnifiedAITracker';
+
+// Save listeners registered by trackers (newest last). See the vscode mock.
+const mockSaveHandlers: Array<(doc: unknown) => void> = [];
 
 function makeTracker(onEvent: (e: unknown) => void): UnifiedAITracker {
   // requireActual so AIDetector is the real implementation, not the
@@ -416,5 +425,104 @@ describe('agentic file change detection (real git repo)', () => {
     } finally {
       fs.rmSync(bare, { recursive: true, force: true });
     }
+  });
+
+  // ---------------------------------------------------------------------
+  // Issue #47: files written by hand, never committed, then moved with `mv`.
+  // Git has no record of them, so only CodeVibe's own fingerprint memory
+  // can tell that the "new" file is really an old one in a new place.
+  // ---------------------------------------------------------------------
+  describe('moves of files Git never tracked (#47)', () => {
+    /** Simulate the student saving a file they typed in the editor. */
+    function saveInEditor(relativePath: string): void {
+      const filePath = path.join(repo, relativePath);
+      const text = fs.readFileSync(filePath, 'utf8');
+      const save = mockSaveHandlers[mockSaveHandlers.length - 1];
+      save({ uri: { fsPath: filePath, scheme: 'file' }, getText: () => text });
+    }
+
+    function moveFile(from: string, to: string): void {
+      fs.mkdirSync(path.dirname(path.join(repo, to)), { recursive: true });
+      fs.renameSync(path.join(repo, from), path.join(repo, to));
+    }
+
+    it('does not flag hand-written files moved with mv before any commit (exact #47 steps)', async () => {
+      fs.mkdirSync(path.join(repo, 'templates'));
+      fs.mkdirSync(path.join(repo, 'static'));
+      fs.writeFileSync(path.join(repo, 'templates', 'script.js'), code(30, 'script'));
+      fs.writeFileSync(path.join(repo, 'templates', 'style.css'), code(30, 'style'));
+      saveInEditor(path.join('templates', 'script.js'));
+      saveInEditor(path.join('templates', 'style.css'));
+
+      // mv templates/style.css templates/script.js static/
+      moveFile(path.join('templates', 'style.css'), path.join('static', 'style.css'));
+      moveFile(path.join('templates', 'script.js'), path.join('static', 'script.js'));
+      await fire(path.join('static', 'style.css'), true);
+      await fire(path.join('static', 'script.js'), true);
+
+      expect(events).toHaveLength(0);
+    });
+
+    it('control: the same move IS flagged if CodeVibe never saw the file (the old #47 behaviour)', async () => {
+      fs.mkdirSync(path.join(repo, 'templates'));
+      fs.writeFileSync(path.join(repo, 'templates', 'script.js'), code(30, 'script'));
+      // No save event: CodeVibe has no memory of this file.
+
+      moveFile(path.join('templates', 'script.js'), path.join('static', 'script.js'));
+      await fire(path.join('static', 'script.js'), true);
+
+      expect(events).toHaveLength(1);
+    });
+
+    it('still flags a moved file whose content changed after the move', async () => {
+      fs.writeFileSync(path.join(repo, 'script.js'), code(10, 'script'));
+      saveInEditor('script.js');
+
+      moveFile('script.js', path.join('static', 'script.js'));
+      fs.appendFileSync(path.join(repo, 'static', 'script.js'), code(20, 'extra'));
+      await fire(path.join('static', 'script.js'), true);
+
+      expect(events).toHaveLength(1);
+    });
+
+    it('still flags a copy, because the original file still exists', async () => {
+      fs.writeFileSync(path.join(repo, 'script.js'), code(30, 'script'));
+      saveInEditor('script.js');
+
+      fs.mkdirSync(path.join(repo, 'static'));
+      fs.copyFileSync(path.join(repo, 'script.js'), path.join(repo, 'static', 'script.js'));
+      await fire(path.join('static', 'script.js'), true);
+
+      expect(events).toHaveLength(1);
+    });
+
+    it('counts an agent-written file once, and not again when it is moved', async () => {
+      fs.writeFileSync(path.join(repo, 'agent.js'), code(30, 'agent'));
+      await fire('agent.js', true); // agent creates the file: counted as AI
+
+      moveFile('agent.js', path.join('lib', 'agent.js'));
+      await fire(path.join('lib', 'agent.js'), true); // only a move
+
+      expect(events).toHaveLength(1);
+    });
+
+    it('recognises the move after a VS Code restart (memory rebuilt from tracked files)', async () => {
+      const original = path.join(repo, 'templates', 'script.js');
+      fs.mkdirSync(path.dirname(original));
+      fs.writeFileSync(original, code(30, 'script'));
+
+      // Fresh tracker = restarted editor with no in-memory fingerprints.
+      // It only knows the file from the persisted baselines.
+      tracker.dispose();
+      tracker = makeTracker((e: unknown) => events.push(e));
+      await tracker.initialize();
+      (tracker as any).fileBaselines.set(original, 30);
+      await (tracker as any).seedFingerprintsFromBaselines();
+
+      moveFile(path.join('templates', 'script.js'), path.join('static', 'script.js'));
+      await fire(path.join('static', 'script.js'), true);
+
+      expect(events).toHaveLength(0);
+    });
   });
 });
