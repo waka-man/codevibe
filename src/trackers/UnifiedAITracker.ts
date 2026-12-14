@@ -18,6 +18,7 @@ import { ScaffoldActivityTracker } from '../detection/ScaffoldCommandDetector';
 import { ChangeAttributionClassifier } from '../detection/ChangeAttributionClassifier';
 import { isGitOperationActive, waitForGitIdle } from '../utils/GitOperationDetector';
 import { findGitMoveSource } from '../utils/GitMoveDetector';
+import { FileFingerprintStore } from '../utils/FileFingerprintStore';
 
 export class UnifiedAITracker extends BaseTracker {
   private aiDetector: AIDetector;
@@ -62,6 +63,13 @@ export class UnifiedAITracker extends BaseTracker {
   // Track cumulative AI lines added per file (for multiple updates before review)
   // This accumulates ALL AI additions since the file was first opened
   private cumulativeAILines: Map<string, number> = new Map();
+
+  // Issue #47: remembers what each seen file contained, so a file moved with
+  // `mv` before it was ever committed is recognised as a move, not AI output.
+  // See FileFingerprintStore for the exact matching rules.
+  private fileFingerprints = new FileFingerprintStore();
+  // Files above this size are not fingerprinted at start-up (keeps it fast).
+  private readonly FINGERPRINT_SEED_MAX_BYTES = 1024 * 1024;
 
   // BUG #2 FIX: Path to persistent baseline storage file
   private baselinesFilePath: string | null = null;
@@ -203,6 +211,59 @@ export class UnifiedAITracker extends BaseTracker {
     }
   }
 
+  /**
+   * Issue #47: record what a file currently contains so a later move of it
+   * can be recognised. Excluded paths (node_modules, build output, ...) are
+   * never remembered.
+   */
+  private rememberFileContent(filePath: string, text: string): void {
+    if (!filePath || this.isExcluded(filePath)) {
+      return;
+    }
+    this.fileFingerprints.remember(filePath, text);
+  }
+
+  /**
+   * Issue #47: after VS Code restarts the in-memory fingerprints are empty.
+   * Re-read the files CodeVibe already tracked (their paths come from the
+   * persisted baselines) so a file written yesterday and moved today is
+   * still recognised. Runs in the background and never blocks start-up;
+   * any file that cannot be read is simply skipped.
+   */
+  private async seedFingerprintsFromBaselines(): Promise<void> {
+    const paths = Array.from(this.fileBaselines.keys());
+    let seeded = 0;
+    for (const filePath of paths) {
+      try {
+        const stat = await fs.promises.stat(filePath);
+        if (!stat.isFile() || stat.size > this.FINGERPRINT_SEED_MAX_BYTES) {
+          continue;
+        }
+        const text = await fs.promises.readFile(filePath, 'utf8');
+        this.rememberFileContent(filePath, text);
+        seeded++;
+      } catch {
+        // Unreadable or already gone - nothing to remember.
+      }
+    }
+    this.log(`[FINGERPRINTS] Seeded ${seeded} file fingerprints from tracked files`);
+  }
+
+  /**
+   * A file moved without changing its content keeps its history: carry its
+   * baseline and pending AI-line count over to the new path, and forget the
+   * old path. Shared by Git-detected moves (#40) and untracked moves (#47).
+   */
+  private adoptMovedFile(sourcePath: string, filePath: string, currentLineCount: number, text: string): void {
+    this.fileBaselines.delete(sourcePath);
+    this.cumulativeAILines.delete(sourcePath);
+    this.fileFingerprints.forget(sourcePath);
+    this.fileBaselines.set(filePath, currentLineCount);
+    this.cumulativeAILines.set(filePath, 0);
+    this.rememberFileContent(filePath, text);
+    this.savePersistedBaselines();
+  }
+
   // BUG #2 FIX: Load baselines from persistent storage
   private loadPersistedBaselines(): void {
     try {
@@ -277,6 +338,8 @@ export class UnifiedAITracker extends BaseTracker {
 
       // BUG #2 FIX: Load persisted baselines first (survives VS Code reload)
       this.loadPersistedBaselines();
+      // Issue #47: rebuild move-detection memory in the background.
+      void this.seedFingerprintsFromBaselines();
 
       // CRITICAL: Initialize baselines for currently open files FIRST
       // This must happen before any other tracking to establish accurate baselines
@@ -421,6 +484,19 @@ export class UnifiedAITracker extends BaseTracker {
       })
     );
 
+    // Issue #47: every save is the moment a hand-written file reaches disk,
+    // so refresh its fingerprint. If the student then moves it with `mv`,
+    // the new file will match. (Feature-detected: some hosts/tests lack it.)
+    if (typeof vscode.workspace.onDidSaveTextDocument === 'function') {
+      this.disposables.push(
+        vscode.workspace.onDidSaveTextDocument((document) => {
+          if (document.uri.scheme === 'file') {
+            this.rememberFileContent(document.uri.fsPath, document.getText());
+          }
+        })
+      );
+    }
+
     // Initialize with currently open files
     for (const editor of vscode.window.visibleTextEditors) {
       const filePath = editor.document.uri.fsPath;
@@ -445,6 +521,7 @@ export class UnifiedAITracker extends BaseTracker {
           continue;
         }
         const lineCount = this.countLines(doc.getText());
+        this.rememberFileContent(filePath, doc.getText());
 
         // Store baseline for this file (stays constant until file is reviewed)
         this.fileBaselines.set(filePath, lineCount);
@@ -471,6 +548,7 @@ export class UnifiedAITracker extends BaseTracker {
     if (this.isExcluded(filePath)) {
       return;
     }
+    this.rememberFileContent(filePath, document.getText());
     const lineCount = this.countLines(document.getText());
 
     // Only set if we don't have a baseline yet
@@ -994,9 +1072,13 @@ export class UnifiedAITracker extends BaseTracker {
     this.log(`\n${'='.repeat(60)}`);
     this.log(`[PROCESS-CHANGE] Starting for: ${fileName}`);
 
+    // Issue #47: whatever happens below, remember what this file now
+    // contains, so a later move of it is recognised.
+    let seenText: string | null = null;
     try {
       const document = await vscode.workspace.openTextDocument(uri);
       const text = document.getText();
+      seenText = text;
       const currentLineCount = this.countLines(text);
 
       this.log(`[PROCESS-CHANGE] currentLineCount=${currentLineCount}`);
@@ -1040,12 +1122,18 @@ export class UnifiedAITracker extends BaseTracker {
                 const movedFrom = findGitMoveSource(workspaceFolder, filePath);
                 if (movedFrom !== null) {
                   this.log(`[PROCESS-CHANGE] SKIPPED - pure Git move from ${movedFrom}: ${fileName}`);
-                  const sourcePath = movedFrom;
-                  this.fileBaselines.delete(sourcePath);
-                  this.cumulativeAILines.delete(sourcePath);
-                  this.fileBaselines.set(filePath, currentLineCount);
-                  this.cumulativeAILines.set(filePath, 0);
-                  this.savePersistedBaselines();
+                  this.adoptMovedFile(movedFrom, filePath, currentLineCount, text);
+                  return;
+                }
+
+                // Issue #47: Git cannot see moves of files it never tracked
+                // (written, never committed, then moved with `mv`). Ask our
+                // own fingerprint memory: same name + identical content +
+                // old path gone = a move, not new AI code.
+                const untrackedSource = this.fileFingerprints.findMoveSource(filePath, text);
+                if (untrackedSource !== null) {
+                  this.log(`[PROCESS-CHANGE] SKIPPED - move of untracked file from ${untrackedSource}: ${fileName}`);
+                  this.adoptMovedFile(untrackedSource, filePath, currentLineCount, text);
                   return;
                 }
               }
@@ -1156,6 +1244,10 @@ export class UnifiedAITracker extends BaseTracker {
     } catch (error) {
       this.log(`[PROCESS-CHANGE] ERROR: ${error}`);
       this.logError('Failed to process external file change', error);
+    } finally {
+      if (seenText !== null) {
+        this.rememberFileContent(filePath, seenText);
+      }
     }
   }
 
